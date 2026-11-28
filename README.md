@@ -1,4 +1,4 @@
-# slack-verified-update
+# fedora-slack-updater
 
 Keep the Slack desktop client on Linux up to date — with the bits coming
 **only from Slack's own CDN**, and every release **cross-verified against
