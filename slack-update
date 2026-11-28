@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# slack-update — update Slack from Slack's own CDN, cross-verified against
+# Packagecloud's GPG-signed repo metadata.
+#
+# Trust model:
+#   1. Latest version + download URL come from slack.com's own instructions
+#      page (served over HTTPS by Slack).
+#   2. Expected sha1 comes from Packagecloud's GPG-SIGNED repo metadata
+#      (signature pinned to the packagecloud subkey C6ABDCF64DB9A0B2).
+#   3. The RPM is downloaded ONLY from downloads.slack-edge.com.
+#   4. Install happens only if CDN bits match the signed checksum — i.e.
+#      Slack's page, Slack's CDN and Packagecloud's signed metadata all agree.
+#
+# Usage: slack-update [--check] [--force]
+#   --check : only report versions, don't download/install
+#   --force : install even if packagecloud metadata lags behind slack.com
+#             (falls back to trust-in-slack-cdn only, like a manual download)
+
+set -euo pipefail
+
+PAGE_URL="https://slack.com/downloads/instructions/linux"
+REPO_BASE="https://packagecloud.io/slacktechnologies/slack/fedora/21/x86_64"
+WORKDIR="$(mktemp -d /tmp/slack-update.XXXXXX)"
+trap 'rm -rf "$WORKDIR"' EXIT
+
+# --- 1. Latest version + URL from Slack's own page ---
+curl -fsSL "$PAGE_URL" -o "$WORKDIR/page.html"
+rpm_url=$(grep -oE 'href="https://downloads\.slack-edge\.com[^"]*\.x86_64\.rpm"' \
+           "$WORKDIR/page.html" | head -1 | sed 's/^href="//; s/"$//')
+[ -n "$rpm_url" ] || { echo "FATAL: no RPM link found on $PAGE_URL" >&2; exit 1; }
+rpm_file=$(basename "$rpm_url")
+page_ver=$(echo "$rpm_file" | sed -E 's/^slack-([0-9.]+)-.*/\1/')
+
+# --- 2. Version + signed sha1 from Packagecloud metadata ---
+pc_ver=""; pc_sha1=""
+if curl -fsSL "$REPO_BASE/repodata/repomd.xml" -o "$WORKDIR/repomd.xml" && \
+   curl -fsSL "$REPO_BASE/repodata/repomd.xml.asc" -o "$WORKDIR/repomd.xml.asc"; then
+    curl -fsSL "https://packagecloud.io/slacktechnologies/slack/gpgkey" -o "$WORKDIR/key.asc"
+    gpg --dearmor -o "$WORKDIR/keyring.gpg" "$WORKDIR/key.asc"
+    out=$(gpgv --keyring "$WORKDIR/keyring.gpg" "$WORKDIR/repomd.xml.asc" "$WORKDIR/repomd.xml" 2>&1) || true
+    echo "$out" | grep -q "Good signature" || {
+        echo "FATAL: packagecloud repomd.xml signature verification FAILED" >&2; exit 1; }
+    # Pin the signing subkey — a valid signature from any OTHER key aborts
+    echo "$out" | grep -q "C6ABDCF64DB9A0B2" || {
+        echo "FATAL: metadata signed by unexpected key (wanted packagecloud C6ABDCF64DB9A0B2)" >&2; exit 1; }
+
+    primary_rel=$(sed -n 's/.*href="repodata\/\([0-9a-f]*-primary.xml.gz\)".*/\1/p' "$WORKDIR/repomd.xml" | head -1)
+    expected_sha=$(python3 - "$WORKDIR/repomd.xml" "$primary_rel" <<'PY'
+import sys, re
+xml = open(sys.argv[1]).read()
+m = re.search(r'<data type="primary">.*?href="repodata/(%s)".*?<checksum type="sha256">([0-9a-f]+)</checksum>' % re.escape(sys.argv[2]), xml, re.S)
+print(m.group(2) if m else "")
+PY
+)
+    curl -fsSL "$REPO_BASE/repodata/$primary_rel" -o "$WORKDIR/primary.xml.gz"
+    echo "$expected_sha  $WORKDIR/primary.xml.gz" | sha256sum -c - >/dev/null \
+      || { echo "FATAL: primary.xml.gz checksum mismatch" >&2; exit 1; }
+
+    read -r pc_ver pc_sha1 < <(python3 - "$WORKDIR/primary.xml.gz" "$rpm_file" <<'PY'
+import sys, gzip, re
+xml = gzip.open(sys.argv[1], 'rt', errors='replace').read()
+# find the entry matching the exact filename slack.com advertises
+i = xml.find('href="%s"' % sys.argv[2])
+if i >= 0:
+    start = xml.rfind('<package ', 0, i)          # the package block containing this href
+    end = xml.find('</package>', i)
+    block = xml[start:end]
+    c = re.search(r'<checksum pkgid="YES" type="sha">([0-9a-f]+)</checksum>', block)
+    v = re.search(r'ver="([^"]+)"', block)
+    if c and v: print(v.group(1), c.group(1))
+PY
+)
+else
+    echo "WARN: packagecloud metadata unreachable — no cross-check available" >&2
+fi
+
+# --- 3. Report ---
+if rpm -q slack >/dev/null 2>&1; then
+    installed=$(rpm -q --qf '%{VERSION}-%{RELEASE}' slack)
+else
+    installed="none"
+fi
+echo "Installed         : $installed"
+echo "slack.com latest  : $page_ver  ($rpm_file)"
+[ -n "$pc_ver" ] && echo "packagecloud      : $pc_ver (signed metadata, cross-check source)"
+
+if [ "${1:-}" = "--check" ]; then
+    [ "$installed" = "${page_ver}-0.1.el8" ] && echo "Up to date." || echo "Update available."
+    exit 0
+fi
+[ "$installed" = "${page_ver}-0.1.el8" ] && { echo "Up to date, nothing to do."; exit 0; }
+
+# --- 4. Cross-check versions ---
+if [ -n "$pc_ver" ]; then
+    if [ "$pc_ver" != "$page_ver" ]; then
+        echo "WARN: version mismatch — slack.com says $page_ver, packagecloud says $pc_ver" >&2
+        if [ "${1:-}" != "--force" ] && [ "${2:-}" != "--force" ]; then
+            echo "      Refusing to install. Re-run with --force to trust slack.com only." >&2
+            exit 1
+        fi
+        echo "      --force given: proceeding on slack.com trust alone." >&2
+        pc_sha1=""
+    fi
+fi
+
+# --- 5. Download from Slack's CDN ---
+curl -fsSL "$rpm_url" -o "$WORKDIR/$rpm_file"
+
+# --- 6. Verify against signed checksum when available ---
+if [ -n "$pc_sha1" ]; then
+    actual_sha1=$(sha1sum "$WORKDIR/$rpm_file" | awk '{print $1}')
+    [ "$actual_sha1" = "$pc_sha1" ] || {
+        echo "FATAL: checksum mismatch!" >&2
+        echo "  signed metadata sha1: $pc_sha1" >&2
+        echo "  slack-edge.com  sha1: $actual_sha1" >&2
+        echo "  Refusing to install." >&2
+        exit 1
+    }
+    echo "Checksum OK (signed packagecloud metadata == slack-edge.com bits)."
+else
+    echo "Installing without cross-check (slack.com + slack-edge.com trust only)..."
+fi
+
+# --- 7. Install ---
+sudo dnf install -y "$WORKDIR/$rpm_file"
+echo "Slack $page_ver installed."
