@@ -18,32 +18,17 @@ own repos, and Slack's official Linux support covers Ubuntu (deb) and
 RHEL/CentOS (rpm) — Fedora users are left to improvise. Every available
 option has a real drawback:
 
-- **Flatpak / Snap** — third-party repackaging, plus well-known Slack
-  breakage under sandboxing (screen sharing, some SSO flows).
-- **Official RPM from slack.com** — genuinely Slack's bits, but the website
-  download is a one-shot file: nothing checks for or installs updates, and
-  Slack's Electron auto-updater does not reliably update RPM installs on
-  Linux. You end up running a stale client with your workspace tokens in it.
-- **Packagecloud DNF repo** — the "official-ish" continuous-update channel
-  some guides point to, and it *is* run by a real, reputable hosting
-  company. But it's still a third party in the trust chain: you're betting
-  that their infrastructure and signing key stay uncompromised forever,
-  and the popular setup guides make that bet worse by configuring the
-  repo with `gpgcheck=0`.
+| Method | Problem |
+|---|---|
+| Manual RPM download from slack.com | Genuinely Slack's bits, but a one-shot file: nothing checks for or installs updates, and Slack's Electron auto-updater does not reliably update RPM installs on Linux. You end up running a stale client with your workspace tokens in it. |
+| Packagecloud DNF repo | The "official-ish" continuous-update channel some guides point to, run by a real, reputable hosting company — but still a third party in the trust chain. Popular setup guides make that bet worse by configuring it with `gpgcheck=0` (no signature verification at all), and the repo still files packages under the ancient `fedora/21` distro bucket, so `$releasever`-based repo files silently resolve to an empty repo on modern Fedora. |
+| Flatpak / Snap | Sandboxed, but a third-party repackaging channel with known Slack feature breakage (screen sharing, some SSO flows). |
 
 `slack-update` is a **more secure hack** for that gap: it keeps the
 convenience of continuous updates while requiring **three independent
 sources to agree** before anything is installed — so no single third
 party, including Packagecloud, is ever fully trusted with executable
 bytes.
-
-Concretely, the alternatives compare like this:
-
-| Method | Problem |
-|---|---|
-| Packagecloud DNF repo | Widely-circulated guides configure it with `gpgcheck=0` — no signature verification at all. The repo also still files packages under the ancient `fedora/21` distro bucket, so `$releasever`-based repo files silently resolve to an empty repo on modern Fedora. |
-| Manual RPM download | You get the bits straight from Slack's CDN, but you must notice and install every update by hand — and stale Slack clients on work machines are a real security problem. |
-| Flatpak | Sandboxed, but a third-party channel with known Slack feature breakage (screen sharing, some SSO flows). |
 
 `slack-update` combines the trust of the manual download with the
 convenience of a repo:
