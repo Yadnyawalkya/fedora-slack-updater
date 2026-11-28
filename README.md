@@ -71,14 +71,19 @@ Make sure `~/.local/bin` is on your `PATH`.
 ```bash
 slack-update --check    # report installed vs latest, change nothing
 slack-update            # download, verify, install/upgrade
-slack-update --force    # proceed even if packagecloud metadata lags
-                        # behind slack.com (trusts slack.com only)
+slack-update --force    # install without the packagecloud cross-check,
+                        # or allow a downgrade (trusts slack.com only)
 ```
 
-`--force` exists because Packagecloud occasionally lags behind Slack's
-website by a day or two. Without it, the script refuses to install on a
-version mismatch; with it, you accept manual-download-level trust for that
-one release.
+The script **fails closed**: it refuses to install if the cross-check
+cannot be completed for *any* reason — metadata unreachable, invalid
+signature, the advertised file missing from signed metadata, a version
+mismatch between slack.com and Packagecloud, an advertised version older
+than what's installed (downgrade), or a sha1 mismatch between the CDN
+download and the signed checksum. `--force` overrides all of those and
+installs on slack.com + slack-edge.com trust alone — equivalent to a
+manual download. It exists because Packagecloud occasionally lags behind
+Slack's website by a day or two.
 
 ### Automatic weekly updates
 

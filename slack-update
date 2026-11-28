@@ -11,10 +11,15 @@
 #   4. Install happens only if CDN bits match the signed checksum — i.e.
 #      Slack's page, Slack's CDN and Packagecloud's signed metadata all agree.
 #
+# The script fails CLOSED: if the cross-check cannot be completed for any
+# reason (metadata unreachable, signature invalid, entry missing, version
+# mismatch), it refuses to install unless --force is given.
+#
 # Usage: slack-update [--check] [--force]
 #   --check : only report versions, don't download/install
-#   --force : install even if packagecloud metadata lags behind slack.com
-#             (falls back to trust-in-slack-cdn only, like a manual download)
+#   --force : skip the packagecloud cross-check and install on
+#             slack.com + slack-edge.com trust alone (like a manual
+#             download). Also required to downgrade.
 
 set -euo pipefail
 
@@ -23,16 +28,28 @@ REPO_BASE="https://packagecloud.io/slacktechnologies/slack/fedora/21/x86_64"
 WORKDIR="$(mktemp -d /tmp/slack-update.XXXXXX)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
+force=0
+for arg in "$@"; do
+    case "$arg" in
+        --check) mode=check ;;
+        --force) force=1 ;;
+        *) echo "Usage: slack-update [--check] [--force]" >&2; exit 2 ;;
+    esac
+done
+
 # --- 1. Latest version + URL from Slack's own page ---
 curl -fsSL "$PAGE_URL" -o "$WORKDIR/page.html"
 rpm_url=$(grep -oE 'href="https://downloads\.slack-edge\.com[^"]*\.x86_64\.rpm"' \
            "$WORKDIR/page.html" | head -1 | sed 's/^href="//; s/"$//')
 [ -n "$rpm_url" ] || { echo "FATAL: no RPM link found on $PAGE_URL" >&2; exit 1; }
 rpm_file=$(basename "$rpm_url")
-page_ver=$(echo "$rpm_file" | sed -E 's/^slack-([0-9.]+)-.*/\1/')
+# full version-release as advertised by slack.com, from the filename:
+# slack-4.53.292-0.1.el8.x86_64.rpm -> 4.53.292-0.1.el8
+page_evr="${rpm_file#slack-}"; page_evr="${page_evr%.x86_64.rpm}"
+page_ver="${page_evr%%-*}"
 
 # --- 2. Version + signed sha1 from Packagecloud metadata ---
-pc_ver=""; pc_sha1=""
+pc_ver=""; pc_sha1=""; meta_ok=0
 if curl -fsSL "$REPO_BASE/repodata/repomd.xml" -o "$WORKDIR/repomd.xml" && \
    curl -fsSL "$REPO_BASE/repodata/repomd.xml.asc" -o "$WORKDIR/repomd.xml.asc"; then
     curl -fsSL "https://packagecloud.io/slacktechnologies/slack/gpgkey" -o "$WORKDIR/key.asc"
@@ -52,6 +69,7 @@ m = re.search(r'<data type="primary">.*?href="repodata/(%s)".*?<checksum type="s
 print(m.group(2) if m else "")
 PY
 )
+    [ -n "$expected_sha" ] || { echo "FATAL: couldn't parse primary.xml location from repomd" >&2; exit 1; }
     curl -fsSL "$REPO_BASE/repodata/$primary_rel" -o "$WORKDIR/primary.xml.gz"
     echo "$expected_sha  $WORKDIR/primary.xml.gz" | sha256sum -c - >/dev/null \
       || { echo "FATAL: primary.xml.gz checksum mismatch" >&2; exit 1; }
@@ -69,38 +87,67 @@ if i >= 0:
     v = re.search(r'ver="([^"]+)"', block)
     if c and v: print(v.group(1), c.group(1))
 PY
-)
+) || true
+    meta_ok=1
 else
-    echo "WARN: packagecloud metadata unreachable — no cross-check available" >&2
+    echo "WARN: packagecloud metadata unreachable — cross-check unavailable" >&2
+fi
+
+# --- fail-closed gate: reachable+valid metadata must list this exact file ---
+if [ "$meta_ok" = 1 ] && [ -z "$pc_ver" ] && [ "$force" = 0 ]; then
+    echo "FATAL: signed packagecloud metadata does not list $rpm_file." >&2
+    echo "       Refusing to install without cross-check. Re-run with --force to override." >&2
+    exit 1
+fi
+if [ "$meta_ok" = 0 ] && [ "$force" = 0 ]; then
+    echo "FATAL: packagecloud cross-check could not be completed." >&2
+    echo "       Refusing to install. Re-run with --force to trust slack.com only." >&2
+    exit 1
 fi
 
 # --- 3. Report ---
 if rpm -q slack >/dev/null 2>&1; then
-    installed=$(rpm -q --qf '%{VERSION}-%{RELEASE}' slack)
+    installed_evr=$(rpm -q --qf '%{VERSION}-%{RELEASE}' slack)
 else
-    installed="none"
+    installed_evr=""
 fi
-echo "Installed         : $installed"
-echo "slack.com latest  : $page_ver  ($rpm_file)"
+echo "Installed         : ${installed_evr:-none}"
+echo "slack.com latest  : $page_evr  ($rpm_file)"
 [ -n "$pc_ver" ] && echo "packagecloud      : $pc_ver (signed metadata, cross-check source)"
 
-if [ "${1:-}" = "--check" ]; then
-    [ "$installed" = "${page_ver}-0.1.el8" ] && echo "Up to date." || echo "Update available."
+# --- version sanity: refuse downgrades (unless --force) ---
+if [ -n "$installed_evr" ]; then
+    installed_ver="${installed_evr%%-*}"
+    order=$(python3 -c '
+import sys
+def k(s): return tuple(int(x) for x in s.split("."))
+a, b = k(sys.argv[1]), k(sys.argv[2])
+print("newer" if a > b else "older" if a < b else "same")' "$installed_ver" "$page_ver")
+    if [ "$order" = "newer" ] && [ "$force" = 0 ]; then
+        echo "FATAL: installed $installed_ver is NEWER than slack.com's $page_ver —" >&2
+        echo "       refusing to downgrade. Re-run with --force if this is intended." >&2
+        exit 1
+    fi
+fi
+
+if [ "${mode:-}" = "check" ]; then
+    if [ "$installed_evr" = "$page_evr" ]; then echo "Up to date."
+    else echo "Update available."; fi
     exit 0
 fi
-[ "$installed" = "${page_ver}-0.1.el8" ] && { echo "Up to date, nothing to do."; exit 0; }
+if [ "$installed_evr" = "$page_evr" ]; then
+    echo "Up to date, nothing to do."; exit 0
+fi
 
 # --- 4. Cross-check versions ---
-if [ -n "$pc_ver" ]; then
-    if [ "$pc_ver" != "$page_ver" ]; then
-        echo "WARN: version mismatch — slack.com says $page_ver, packagecloud says $pc_ver" >&2
-        if [ "${1:-}" != "--force" ] && [ "${2:-}" != "--force" ]; then
-            echo "      Refusing to install. Re-run with --force to trust slack.com only." >&2
-            exit 1
-        fi
-        echo "      --force given: proceeding on slack.com trust alone." >&2
-        pc_sha1=""
+if [ -n "$pc_ver" ] && [ "$pc_ver" != "$page_ver" ]; then
+    if [ "$force" = 0 ]; then
+        echo "FATAL: version mismatch — slack.com says $page_ver, packagecloud says $pc_ver." >&2
+        echo "       Refusing to install. Re-run with --force to trust slack.com only." >&2
+        exit 1
     fi
+    echo "WARN: --force given, proceeding despite version mismatch ($page_ver vs $pc_ver)." >&2
+    pc_sha1=""
 fi
 
 # --- 5. Download from Slack's CDN ---
@@ -118,9 +165,9 @@ if [ -n "$pc_sha1" ]; then
     }
     echo "Checksum OK (signed packagecloud metadata == slack-edge.com bits)."
 else
-    echo "Installing without cross-check (slack.com + slack-edge.com trust only)..."
+    echo "WARN: installing without cross-check (slack.com + slack-edge.com trust only)." >&2
 fi
 
-# --- 7. Install ---
+# --- 7. Install (dnf treats this as an upgrade when a newer version exists) ---
 sudo dnf install -y "$WORKDIR/$rpm_file"
 echo "Slack $page_ver installed."
