@@ -13,8 +13,31 @@ Up to date, nothing to do.
 
 ## Why this exists
 
-The common ways to install Slack on RPM-based Linux (Fedora, RHEL, CentOS
-Stream, Rocky, Alma...) all have a catch:
+Slack has **no official support for Fedora**. There is no Slack in Fedora's
+own repos, and Slack's official Linux support covers Ubuntu (deb) and
+RHEL/CentOS (rpm) — Fedora users are left to improvise. Every available
+option has a real drawback:
+
+- **Flatpak / Snap** — third-party repackaging, plus well-known Slack
+  breakage under sandboxing (screen sharing, some SSO flows).
+- **Official RPM from slack.com** — genuinely Slack's bits, but the website
+  download is a one-shot file: nothing checks for or installs updates, and
+  Slack's Electron auto-updater does not reliably update RPM installs on
+  Linux. You end up running a stale client with your workspace tokens in it.
+- **Packagecloud DNF repo** — the "official-ish" continuous-update channel
+  some guides point to, and it *is* run by a real, reputable hosting
+  company. But it's still a third party in the trust chain: you're betting
+  that their infrastructure and signing key stay uncompromised forever,
+  and the popular setup guides make that bet worse by configuring the
+  repo with `gpgcheck=0`.
+
+`slack-update` is a **more secure hack** for that gap: it keeps the
+convenience of continuous updates while requiring **three independent
+sources to agree** before anything is installed — so no single third
+party, including Packagecloud, is ever fully trusted with executable
+bytes.
+
+Concretely, the alternatives compare like this:
 
 | Method | Problem |
 |---|---|
